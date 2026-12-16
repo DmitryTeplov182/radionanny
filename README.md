@@ -37,8 +37,10 @@ To start it at login, go to **System Settings → General → Login Items → +*
 | `cry 0.03 · peak 0.41 · sound -72 dB` | Live model score, 10-second peak and input level |
 | Show / Hide video | Toggle the camera window |
 | Auto volume | Turn automatic volume control on or off (off = the window plays at full volume) |
-| Sensitivity | **Low** 0.25 (fewer false alarms) · **Medium** 0.15 · **High** 0.10 (catches quiet crying) |
-| Detect Whimpering & Screaming | Also react to the *Whimper* and *Screaming* classes |
+| Sensitivity | **Low** 0.15 (fewer false alarms) · **Medium** 0.10 · **High** 0.06 (catches quiet crying) |
+| Detect Whimpering & Screaming | Also react to the *Whimper*, *Wail, moan* and *Screaming* classes |
+| Save Sound Clips for Tuning | Save 6-second clips whenever the cry score reaches half the threshold (see [Tuning](#tuning)) |
+| Open Clips Folder | `~/Library/Application Support/Radionanny/clips` |
 | Camera Settings… | Change camera IP, stream, username and password |
 | Open log | `~/Library/Logs/Radionanny.log` |
 
@@ -57,7 +59,8 @@ Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--cry-threshold` | `0.15` | Model confidence needed to count as crying |
+| `--cry-threshold` | `0.10` | Summed *Baby cry* + *Crying, sobbing* probability needed to count as crying |
+| `--save-clips` | off | Save audio clips near the threshold for tuning |
 | `--cry-hits` | `2` | How many of the last 4 half-second windows must be crying |
 | `--whimper` | off | Also detect whimpering and screaming |
 | `--quiet-volume` / `--loud-volume` | `25` / `100` | Video window volume when calm / crying |
@@ -79,15 +82,23 @@ RTSP camera ──► ffmpeg ──► 16 kHz mono PCM ──► auto gain ─�
                                   notification + window volume up ◄─┘   (back down after --hold-s)
 ```
 
-The default threshold was tuned on [ESC-50](https://github.com/karolpiczak/ESC-50) clips attenuated to a typical camera level (−40 dB) and run through the same auto-gain stage:
+Many cameras (Tapo included) send audio as **8 kHz G.711 A-law**, i.e. telephone quality: everything above 4 kHz is gone and YAMNet tends to hear "Telephone" in it. The default threshold was tuned on [ESC-50](https://github.com/karolpiczak/ESC-50) clips passed through that exact path (−40 dB, 8 kHz A-law, back to 16 kHz, auto gain):
 
-| Threshold | Crying detected | False alarms (laughing, coughing, cat, snoring, breathing, dog, …) |
+| Threshold (summed cry score) | Crying detected | False alarms (laughing, coughing, cat, snoring, breathing, dog, siren, …) |
 |---|---|---|
-| 0.10 | 16 / 16 | 1 / 38 |
-| **0.15** | **16 / 16** | **0 / 38** |
-| 0.25 | 14 / 16 | 0 / 38 |
+| 0.05 | 16 / 16 | 2 / 38 |
+| **0.10** | **16 / 16** | **1 / 38** (siren) |
+| 0.15 | 15 / 16 | 0 / 38 |
 
-Real rooms differ. Watch the `peak` value in the menu while the baby cries or fusses and pick the preset that fits.
+In a quiet nursery the score sits at 0.00–0.03.
+
+## Tuning
+
+Real rooms differ: the crib may be far from the microphone, and a fussing baby scores lower than a full cry. To tune the detector:
+
+1. Turn on **Save Sound Clips for Tuning**. Every time the score reaches half the threshold, the last 6 seconds of audio are saved (kept locally, the newest 200).
+2. After the baby has cried or fussed a few times, open the clips folder. The file names contain the score, e.g. `20261216-031502_score0.07.wav`.
+3. Pick the preset just below the scores of the real cries. If false alarms show up in the clips instead, go one preset lower.
 
 ## Files
 

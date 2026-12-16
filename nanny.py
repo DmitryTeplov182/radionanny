@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.request
+import wave
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,7 +46,10 @@ CONFIG_DIR = Path.home() / "Library" / "Application Support" / "Radionanny"
 MODEL_PATH = CONFIG_DIR / "yamnet.tflite"
 # AudioSet class indices from yamnet_class_map.csv
 CRY_CLASSES = {20: "Baby cry, infant cry", 19: "Crying, sobbing"}
-EXTRA_CLASSES = {21: "Whimper", 11: "Screaming"}
+EXTRA_CLASSES = {21: "Whimper", 22: "Wail, moan", 11: "Screaming"}
+CLIPS_DIR = CONFIG_DIR / "clips"
+CLIP_S = 6            # seconds of audio saved per clip
+MAX_CLIPS = 200
 
 
 # ---------------------------------------------------------------- config
@@ -100,10 +104,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--loud-volume", type=int, default=100, help="video window volume when crying, 0-100 (default 100)")
     p.add_argument("--system-volume", action="store_true",
                    help="change the macOS system volume instead of the video window volume")
-    # 0.15 tuned on ESC-50 (-40 dB level + auto gain): cry 16/16, false positives 0/38
-    # among laughing, coughing, cat, snoring, breathing, dog etc.; 0.10 already triggers on a cat
-    p.add_argument("--cry-threshold", type=float, default=float(os.environ.get("NANNY_CRY_THRESHOLD", 0.15)),
-                   help="model confidence 0..1, above = crying (default 0.15; lower = more sensitive)")
+    # 0.10 tuned on ESC-50 passed through the camera path (-40 dB, 8 kHz G.711 A-law, auto gain):
+    # cry 16/16, false positives 1/38 (a siren) among laughing, coughing, cat, snoring, dog etc.
+    p.add_argument("--cry-threshold", type=float, default=float(os.environ.get("NANNY_CRY_THRESHOLD", 0.10)),
+                   help="summed cry probability 0..1, above = crying (default 0.10; lower = more sensitive)")
+    p.add_argument("--save-clips", action="store_true", default=os.environ.get("NANNY_SAVE_CLIPS") == "1",
+                   help=f"save {CLIP_S}s audio clips when the cry score reaches half the threshold, "
+                        f"for tuning (env NANNY_SAVE_CLIPS=1, folder {CLIPS_DIR})")
     p.add_argument("--cry-hits", type=int, default=2,
                    help="how many of the last 4 windows (~2 s) must be crying (default 2)")
     p.add_argument("--whimper", action="store_true", default=os.environ.get("NANNY_WHIMPER") == "1",
@@ -159,6 +166,9 @@ class CryDetector:
     _buf: np.ndarray = field(default_factory=lambda: np.zeros(YAMNET_SAMPLES, np.float32))
     _hist: deque = field(default_factory=lambda: deque(maxlen=4))
     _recent: deque = field(default_factory=lambda: deque(maxlen=int(10 / HOP_S)))
+    save_clips: bool = False
+    _clip: deque = field(default_factory=lambda: deque(maxlen=int(CLIP_S / HOP_S)))
+    _last_clip: float = 0.0
 
     def __post_init__(self) -> None:
         from ai_edge_litert.interpreter import Interpreter
@@ -176,6 +186,22 @@ class CryDetector:
     def peak(self) -> float:
         return max(self._recent, default=0.0)
 
+    def _save_clip(self) -> None:
+        now = time.monotonic()
+        if now - self._last_clip < CLIP_S:   # one clip per CLIP_S seconds
+            return
+        self._last_clip = now
+        CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+        pcm = (np.clip(np.concatenate(list(self._clip)), -1, 1) * 32767).astype(np.int16)
+        path = CLIPS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}_score{self.score:.2f}.wav"
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SR)
+            wf.writeframes(pcm.tobytes())
+        for old in sorted(CLIPS_DIR.glob("*.wav"))[:-MAX_CLIPS]:
+            old.unlink()
+
     def feed(self, pcm: np.ndarray) -> bool:
         x = pcm.astype(np.float32) / 32768.0
         self._buf = np.concatenate([self._buf[len(x):], x])
@@ -188,8 +214,12 @@ class CryDetector:
         self._it.set_tensor(self._in, w)
         self._it.invoke()
         scores = self._it.get_tensor(self._out)[0]
-        self.score = float(scores[self._idx].max())
+        # camera audio often splits confidence between "Baby cry" and "Crying, sobbing": sum, not max
+        self.score = min(1.0, float(scores[self._idx].sum()))
         self._recent.append(self.score)
+        self._clip.append(x)
+        if self.save_clips and self.score >= self.threshold / 2:
+            self._save_clip()
         self._hist.append(self.score >= self.threshold)
         return sum(self._hist) >= self.hits_needed
 
@@ -401,7 +431,8 @@ class Runner:
             raise SystemExit("ffmpeg is required: brew install ffmpeg")
         self.args = args
         classes = CRY_CLASSES | (EXTRA_CLASSES if args.whimper else {})
-        self.nanny = Nanny(args, CryDetector(args.cry_threshold, args.cry_hits, classes, args.gain_db),
+        cry = CryDetector(args.cry_threshold, args.cry_hits, classes, args.gain_db, save_clips=args.save_clips)
+        self.nanny = Nanny(args, cry,
                            MotionDetector(args.motion_pct, args.motion_min_s) if args.motion else None)
         self.stop = threading.Event()
         self.viewer: subprocess.Popen | None = None

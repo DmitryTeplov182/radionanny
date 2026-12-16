@@ -25,9 +25,9 @@ import nanny  # noqa: E402
 
 LOG = Path.home() / "Library" / "Logs" / "Radionanny.log"
 SENSITIVITY = [
-    ("Low: fewer false alarms", 0.25),
-    ("Medium", 0.15),
-    ("High: catches quiet crying", 0.10),
+    ("Low: fewer false alarms", 0.15),
+    ("Medium", 0.10),
+    ("High: catches quiet crying", 0.06),
 ]
 
 
@@ -115,12 +115,15 @@ class App(rumps.App):
             self.sens_items.append(item)
             self.sens_menu.add(item)
         self.whimper_item = rumps.MenuItem("Detect Whimpering & Screaming", callback=self.toggle_whimper)
+        self.clips_item = rumps.MenuItem("Save Sound Clips for Tuning", callback=self.toggle_clips)
 
         self.menu = [
             self.status_item, None,
             self.video_item, self.volume_item, None,
             self.sens_menu, self.whimper_item, None,
             rumps.MenuItem("Camera Settings…", callback=lambda _: self.edit_camera()),
+            self.clips_item,
+            rumps.MenuItem("Open Clips Folder", callback=self.open_clips),
             rumps.MenuItem("Open log", callback=lambda _: subprocess.run(["open", "-a", "Console", str(LOG)])),
             None,
             rumps.MenuItem("Quit", callback=self.quit),
@@ -151,6 +154,7 @@ class App(rumps.App):
         for item in self.sens_items:
             item.state = th is not None and abs(item.threshold - th) < 1e-6
         self.whimper_item.state = bool(self.runner and self.runner.args.whimper)
+        self.clips_item.state = bool(self.runner and self.runner.args.save_clips)
 
     def _first_setup(self, timer: rumps.Timer) -> None:
         timer.stop()
@@ -199,6 +203,17 @@ class App(rumps.App):
             self.runner.args.whimper = bool(item.state)
             classes = nanny.CRY_CLASSES | (nanny.EXTRA_CLASSES if item.state else {})
             self.runner.nanny.cry.set_classes(classes)
+
+    def toggle_clips(self, item: rumps.MenuItem) -> None:
+        item.state = not item.state
+        nanny.save_settings({"NANNY_SAVE_CLIPS": "1" if item.state else None})
+        if self.runner:
+            self.runner.args.save_clips = bool(item.state)
+            self.runner.nanny.cry.save_clips = bool(item.state)
+
+    def open_clips(self, _) -> None:
+        nanny.CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["open", str(nanny.CLIPS_DIR)])
 
     def edit_camera(self) -> None:
         host, path, user, pw = split_url(os.environ.get("NANNY_URL"))
