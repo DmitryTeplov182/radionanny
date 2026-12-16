@@ -21,7 +21,7 @@ Turn any RTSP camera into a smart baby monitor on your Mac. Radionanny watches t
 ## Install the menu bar app
 
 ```bash
-git clone https://github.com/<you>/radionanny.git
+git clone https://github.com/DmitryTeplov182/radionanny.git
 cd radionanny
 ./build_app.sh            # installs /Applications/Radionanny.app
 ```
