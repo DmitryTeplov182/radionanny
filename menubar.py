@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10,<3.13"
-# dependencies = ["numpy", "ai-edge-litert", "rumps"]
+# dependencies = ["numpy", "ai-edge-litert", "pyzmq", "rumps"]
 # ///
 """Radionanny in the macOS menu bar: 👶 calm / 😭 crying."""
 
@@ -181,6 +181,8 @@ class App(rumps.App):
         self.no_volume = not item.state
         if self.runner:
             self.runner.args.no_volume = self.no_volume
+            # off: play at full volume; on: back to the calm/crying level
+            self.runner.set_volume(100 if self.no_volume else self.runner.nanny.target_volume)
 
     def set_sensitivity(self, item: rumps.MenuItem) -> None:
         nanny.save_settings({"NANNY_CRY_THRESHOLD": f"{item.threshold:.2f}"})

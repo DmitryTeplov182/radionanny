@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10,<3.13"
-# dependencies = ["numpy", "ai-edge-litert"]
+# dependencies = ["numpy", "ai-edge-litert", "pyzmq"]
 # ///
 """Radionanny: baby CRY detection on an RTSP stream (YAMNet, runs locally) + macOS volume control.
 
@@ -9,8 +9,10 @@ ffmpeg reads the stream and outputs 16 kHz mono PCM (plus small grayscale frames
 Every 0.5 s the YAMNet model scores the last ~1 s of audio for the AudioSet classes
 "Baby cry, infant cry" and "Crying, sobbing".
 
-Crying -> macOS notification + system volume up.
+Crying -> macOS notification + video window volume up.
 No crying for --hold-s seconds -> volume back down.
+The volume of the ffplay window is changed live via ffmpeg's azmq filter; the system volume is not touched
+(unless --system-volume).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import argparse
 import math
 import os
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -93,8 +96,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-view", dest="view", action="store_false", help="no video window")
     p.add_argument("--no-volume", action="store_true", help="do not touch the system volume")
     p.add_argument("--no-notify", action="store_true", help="no macOS notifications")
-    p.add_argument("--quiet-volume", type=int, default=25, help="volume when quiet, 0-100 (default 25)")
-    p.add_argument("--loud-volume", type=int, default=70, help="volume when crying, 0-100 (default 70)")
+    p.add_argument("--quiet-volume", type=int, default=25, help="video window volume when quiet, 0-100 (default 25)")
+    p.add_argument("--loud-volume", type=int, default=100, help="video window volume when crying, 0-100 (default 100)")
+    p.add_argument("--system-volume", action="store_true",
+                   help="change the macOS system volume instead of the video window volume")
     # 0.15 tuned on ESC-50 (-40 dB level + auto gain): cry 16/16, false positives 0/38
     # among laughing, coughing, cat, snoring, breathing, dog etc.; 0.10 already triggers on a cat
     p.add_argument("--cry-threshold", type=float, default=float(os.environ.get("NANNY_CRY_THRESHOLD", 0.15)),
@@ -123,7 +128,7 @@ def osascript(script: str) -> None:
     subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def set_volume(v: int) -> None:
+def set_system_volume(v: int) -> None:
     osascript(f"set volume output volume {max(0, min(100, v))}")
 
 
@@ -231,6 +236,11 @@ class Nanny:
     crying: bool = False
     moving: bool = False
     proc: subprocess.Popen | None = None
+    set_volume: object = None   # callable(int), provided by Runner
+
+    @property
+    def target_volume(self) -> int:
+        return self.args.loud_volume if self.loud else self.args.quiet_volume
 
     def _notify(self, kind: str, text: str) -> None:
         now = time.monotonic()
@@ -243,8 +253,8 @@ class Nanny:
             self.last_cry = time.monotonic()
             if not self.loud:
                 self.loud = True
-                if not self.args.no_volume:
-                    set_volume(self.args.loud_volume)
+                if not self.args.no_volume and self.set_volume:
+                    self.set_volume(self.args.loud_volume)
                 log(f"😭 crying ({self.cry.score:.2f}): volume -> {self.args.loud_volume}")
             self._notify("cry", "Baby is crying")
 
@@ -256,8 +266,8 @@ class Nanny:
         with self.lock:
             if self.loud and time.monotonic() - self.last_cry > self.args.hold_s:
                 self.loud = False
-                if not self.args.no_volume:
-                    set_volume(self.args.quiet_volume)
+                if not self.args.no_volume and self.set_volume:
+                    self.set_volume(self.args.quiet_volume)
                 log(f"🔈 no crying for {self.args.hold_s:.0f}s: volume -> {self.args.quiet_volume}")
 
 
@@ -337,14 +347,50 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
         proc.wait()
 
 
-def start_viewer(url: str) -> subprocess.Popen:
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def start_viewer(url: str, volume: int, zmq_port: int) -> subprocess.Popen:
     live = (["-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay"]
             if url.startswith("rtsp") else [])
+    # azmq listens for "volume@vol volume X" commands so the volume can change while playing
+    # quotes protect the value at filtergraph level, "\\:" escapes ':' at option level
+    af = (f"highpass=f=150,afftdn=nf=-25,azmq='bind_address=tcp\\://127.0.0.1\\:{zmq_port}',"
+          f"volume@vol=volume={volume / 100:.2f}")
     return subprocess.Popen([
         "ffplay", "-loglevel", "error", *live,
         "-alwaysontop", "-x", "480", "-y", "270", "-window_title", "Radionanny",
-        "-af", "highpass=f=150,afftdn=nf=-25", url,
+        "-af", af, url,
     ], start_new_session=True)
+
+
+class ViewerVolume:
+    """Sends live volume commands to ffplay's azmq filter."""
+
+    def __init__(self, port: int) -> None:
+        import zmq
+        self._zmq, self.port = zmq, port
+        self._ctx = zmq.Context.instance()
+        self._sock = None
+
+    def set(self, v: int) -> bool:
+        zmq = self._zmq
+        if self._sock is None:
+            self._sock = self._ctx.socket(zmq.REQ)
+            self._sock.setsockopt(zmq.LINGER, 0)
+            self._sock.setsockopt(zmq.RCVTIMEO, 1000)
+            self._sock.setsockopt(zmq.SNDTIMEO, 1000)
+            self._sock.connect(f"tcp://127.0.0.1:{self.port}")
+        try:
+            self._sock.send_string(f"volume@vol volume {max(0, min(100, v)) / 100:.2f}")
+            return self._sock.recv_string().startswith("0")
+        except zmq.ZMQError:
+            self._sock.close()   # a REQ socket is stuck after a timeout, start over next time
+            self._sock = None
+            return False
 
 
 class Runner:
@@ -359,11 +405,20 @@ class Runner:
                            MotionDetector(args.motion_pct, args.motion_min_s) if args.motion else None)
         self.stop = threading.Event()
         self.viewer: subprocess.Popen | None = None
+        self._viewer_volume: ViewerVolume | None = None
         self._detector: threading.Thread | None = None
+        self.nanny.set_volume = self.set_volume
+
+    def set_volume(self, v: int) -> None:
+        if self.args.system_volume:
+            set_system_volume(v)
+        elif self.video_open and self._viewer_volume:
+            if not self._viewer_volume.set(v):
+                log("could not change the video window volume")
 
     def start(self) -> None:
-        if not self.args.no_volume:
-            set_volume(self.args.quiet_volume)
+        if not self.args.no_volume and self.args.system_volume:
+            set_system_volume(self.args.quiet_volume)
         if self.args.view:
             self.show_video()
         self._detector = threading.Thread(target=run_detector, args=(self.nanny, self.stop), daemon=True)
@@ -375,7 +430,11 @@ class Runner:
 
     def show_video(self) -> None:
         if not self.video_open:
-            self.viewer = start_viewer(self.args.url or self.args.detect_url)
+            port = free_port()
+            # system-volume mode or auto volume off: the window plays at full volume
+            vol = 100 if self.args.system_volume or self.args.no_volume else self.nanny.target_volume
+            self.viewer = start_viewer(self.args.url or self.args.detect_url, vol, port)
+            self._viewer_volume = ViewerVolume(port)
 
     def hide_video(self) -> None:
         if self.video_open:

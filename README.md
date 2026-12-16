@@ -3,7 +3,7 @@
 Turn any RTSP camera into a smart baby monitor on your Mac. Radionanny watches the camera's audio, recognizes **baby crying** with an on-device ML model and turns the volume up only when the baby actually cries. Breathing, rustling, adult speech and a white-noise machine don't trigger it.
 
 - 😭 **Cry detection, not loudness detection.** Uses [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet), Google's AudioSet sound classifier. It runs locally on the CPU and no audio leaves your Mac.
-- 🔊 **Auto volume.** Raises the macOS volume when crying starts and lowers it after a quiet period.
+- 🔊 **Auto volume.** Raises the volume of the video window when crying starts and lowers it after a quiet period. Your music and calls are not affected.
 - 🔔 **Notifications** in macOS Notification Center.
 - 📺 **Low-latency video window** via `ffplay`.
 - 👶 **Menu bar app** with sensitivity presets, a camera settings dialog and a live cry score.
@@ -36,7 +36,7 @@ To start it at login, go to **System Settings → General → Login Items → +*
 |---|---|
 | `cry 0.03 · peak 0.41 · sound -72 dB` | Live model score, 10-second peak and input level |
 | Show / Hide video | Toggle the camera window |
-| Auto volume | Turn automatic volume control on or off |
+| Auto volume | Turn automatic volume control on or off (off = the window plays at full volume) |
 | Sensitivity | **Low** 0.25 (fewer false alarms) · **Medium** 0.15 · **High** 0.10 (catches quiet crying) |
 | Detect Whimpering & Screaming | Also react to the *Whimper* and *Screaming* classes |
 | Camera Settings… | Change camera IP, stream, username and password |
@@ -60,7 +60,8 @@ Useful options:
 | `--cry-threshold` | `0.15` | Model confidence needed to count as crying |
 | `--cry-hits` | `2` | How many of the last 4 half-second windows must be crying |
 | `--whimper` | off | Also detect whimpering and screaming |
-| `--quiet-volume` / `--loud-volume` | `25` / `70` | System volume when calm / crying |
+| `--quiet-volume` / `--loud-volume` | `25` / `100` | Video window volume when calm / crying |
+| `--system-volume` | off | Change the macOS system volume instead of the window volume |
 | `--hold-s` | `60` | Seconds without crying before the volume goes back down |
 | `--detect-url` | = `--url` | Use a lighter stream (e.g. `stream2`) for detection |
 | `--motion` | off | Also send motion notifications |
@@ -75,7 +76,7 @@ RTSP camera ──► ffmpeg ──► 16 kHz mono PCM ──► auto gain ─�
                                                                     │
                                          ≥ threshold in 2 of last 4 windows → crying
                                                                     │
-                                      notification + volume up ◄────┘   (back down after --hold-s)
+                                      notification + window volume up ◄┘   (back down after --hold-s)
 ```
 
 The default threshold was tuned on [ESC-50](https://github.com/karolpiczak/ESC-50) clips attenuated to a typical camera level (−40 dB) and run through the same auto-gain stage:
@@ -100,9 +101,9 @@ Settings live in `~/Library/Application Support/Radionanny/.env` (mode `600`, be
 
 ## Notes
 
-- Radionanny changes the **system** output volume, because ffplay's own volume can't be controlled from outside.
+- Window volume is changed live through ffmpeg's `azmq` filter (Homebrew's ffmpeg is built with ZeroMQ). If your ffmpeg lacks it, use `--system-volume`.
 - The `.app` is a thin wrapper that runs the scripts through `uv`, so it needs `uv` and `ffmpeg` from Homebrew. After changing the code, run `./build_app.sh` again.
-- On first use macOS may ask to allow notifications and to let Radionanny control the system (needed for the volume change via `osascript`).
+- On first use macOS may ask to allow notifications (and, with `--system-volume`, to let Radionanny control the system volume via `osascript`).
 - This is a convenience tool, not a medical or safety device. Don't rely on it as the only way to monitor a child.
 
 ## License
