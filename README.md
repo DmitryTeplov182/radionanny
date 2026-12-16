@@ -76,7 +76,7 @@ RTSP camera ──► ffmpeg ──► 16 kHz mono PCM ──► auto gain ─�
                                                                     │
                                          ≥ threshold in 2 of last 4 windows → crying
                                                                     │
-                                      notification + window volume up ◄┘   (back down after --hold-s)
+                                  notification + window volume up ◄─┘   (back down after --hold-s)
 ```
 
 The default threshold was tuned on [ESC-50](https://github.com/karolpiczak/ESC-50) clips attenuated to a typical camera level (−40 dB) and run through the same auto-gain stage:
