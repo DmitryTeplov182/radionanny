@@ -168,7 +168,9 @@ class CryDetector:
     _recent: deque = field(default_factory=lambda: deque(maxlen=int(10 / HOP_S)))
     save_clips: bool = False
     _clip: deque = field(default_factory=lambda: deque(maxlen=int(CLIP_S / HOP_S)))
+    _clip_scores: deque = field(default_factory=lambda: deque(maxlen=int(CLIP_S / HOP_S)))
     _last_clip: float = 0.0
+    _clip_wait: int = -1             # windows left before a triggered clip is written
 
     def __post_init__(self) -> None:
         from ai_edge_litert.interpreter import Interpreter
@@ -187,13 +189,9 @@ class CryDetector:
         return max(self._recent, default=0.0)
 
     def _save_clip(self) -> None:
-        now = time.monotonic()
-        if now - self._last_clip < CLIP_S:   # one clip per CLIP_S seconds
-            return
-        self._last_clip = now
         CLIPS_DIR.mkdir(parents=True, exist_ok=True)
         pcm = (np.clip(np.concatenate(list(self._clip)), -1, 1) * 32767).astype(np.int16)
-        path = CLIPS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}_score{self.score:.2f}.wav"
+        path = CLIPS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}_score{max(self._clip_scores):.2f}.wav"
         with wave.open(str(path), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -218,8 +216,17 @@ class CryDetector:
         self.score = min(1.0, float(scores[self._idx].sum()))
         self._recent.append(self.score)
         self._clip.append(x)
-        if self.save_clips and self.score >= self.threshold / 2:
-            self._save_clip()
+        self._clip_scores.append(self.score)
+        if self.save_clips:
+            # trigger at half the threshold, then record CLIP_S/2 more so the event sits mid-clip
+            if self._clip_wait < 0 and self.score >= self.threshold / 2 \
+                    and time.monotonic() - self._last_clip >= CLIP_S:
+                self._clip_wait = int(CLIP_S / 2 / HOP_S)
+            if self._clip_wait == 0:
+                self._save_clip()
+                self._last_clip = time.monotonic()
+            if self._clip_wait >= 0:
+                self._clip_wait -= 1
         self._hist.append(self.score >= self.threshold)
         return sum(self._hist) >= self.hits_needed
 
